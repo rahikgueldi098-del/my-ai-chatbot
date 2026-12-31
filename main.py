@@ -1,5 +1,7 @@
 import base64
 import collections
+import html
+import secrets
 import io
 import json
 import os
@@ -3993,6 +3995,7 @@ res = await fetch('/api/chats', { headers: getAuthHeaders() });
 if (res.status === 401) return;
 if (res.ok) {
 chats = await res.json();
+loadFolders();
 } else {
 chats = [];
 }
@@ -4276,15 +4279,84 @@ renderSidebar();
 }
 }, t));
 });
-function getPins() {
-try { return JSON.parse(localStorage.getItem('nova_pins') || '[]'); } catch (e) { return []; }
+let folders = [];
+let versionsCache = {};
+function getPins() { return chats.filter(c => c.pinned).map(c => c.id); }
+async function api(path, method, body) {
+const res = await fetch(path, { method: method || 'GET', headers: getAuthHeaders(), body: body ? JSON.stringify(body) : undefined });
+if (!res.ok) throw new Error('Request failed');
+return res.json();
 }
-function togglePin(id, e) {
+async function loadFolders() {
+try { folders = await api('/api/folders'); renderSidebar(); } catch (e) {}
+}
+async function togglePin(id, e) {
 e.stopPropagation();
-const pins = getPins();
-const next = pins.includes(id) ? pins.filter(p => p !== id) : pins.concat(id);
-try { localStorage.setItem('nova_pins', JSON.stringify(next)); } catch (err) {}
+const chat = chats.find(c => c.id === id);
+try { await api(`/api/chats/${id}/meta`, 'POST', { pinned: !chat.pinned }); chat.pinned = !chat.pinned; renderSidebar(); }
+catch (err) { alert('Could not pin this chat.'); }
+}
+async function setFolder(chat, e) {
+e.stopPropagation();
+const old = folders.find(f => f.id === chat.folder_id);
+const name = prompt('Folder name (leave empty to remove):', old ? old.name : '');
+if (name === null) return;
+const body = { folder: name };
+if (name.trim()) {
+const found = folders.find(f => f.name === name.trim());
+const text = prompt('Instructions for every chat in this folder:', found ? found.instructions || '' : '');
+if (text !== null) body.instructions = text;
+}
+try {
+await api(`/api/chats/${chat.id}/meta`, 'POST', body);
+folders = await api('/api/folders');
+const f = folders.find(x => x.name === name.trim().slice(0, 40));
+chat.folder_id = f ? f.id : null;
 renderSidebar();
+} catch (err) { alert('Could not update the folder.'); }
+}
+async function shareChat(id, e) {
+e.stopPropagation();
+try {
+if (!confirm('Create a public link? Anyone who has it can read a copy of this chat. (Cancel to remove an existing link.)')) {
+if (confirm('Remove the existing public link of this chat?')) await api(`/api/chats/${id}/share`, 'DELETE');
+return;
+}
+const r = await api(`/api/chats/${id}/share`, 'POST');
+prompt('Copy your link:', location.origin + r.path);
+} catch (err) { alert('Could not share this chat.'); }
+}
+async function showVersions(msgDiv) {
+let el = msgDiv.previousElementSibling;
+while (el && !(el._hist && el._hist.role === 'user')) el = el.previousElementSibling;
+const id = currentChatId;
+if (!el || !id || tempChat) return;
+const pos = currentHistory.indexOf(el._hist);
+let all = [];
+try { all = await (versionsCache[id] = versionsCache[id] || api(`/api/chats/${id}/versions`)); }
+catch (e) { delete versionsCache[id]; return; }
+const list = all.filter(v => v.position === pos && v.prompt === el._hist.content);
+if (!list.length || msgDiv.querySelector('.ver-box')) return;
+const wrap = document.createElement('div');
+wrap.className = 'ver-box';
+const label = document.createElement('span');
+const view = document.createElement('div');
+let i = list.length;
+const draw = () => {
+label.textContent = i === list.length ? ` Current answer (${i + 1}/${list.length + 1}) ` : ` Older answer ${i + 1}/${list.length + 1} `;
+view.innerHTML = i === list.length ? '' : safeParseMarkdown(list[i].content);
+};
+[['‹', -1], ['›', 1]].forEach(([t, step]) => {
+const b = document.createElement('button');
+b.className = 'action-btn';
+b.textContent = t;
+b.onclick = () => { i = Math.max(0, Math.min(list.length, i + step)); draw(); };
+wrap.appendChild(b);
+if (step < 0) wrap.appendChild(label);
+});
+wrap.appendChild(view);
+draw();
+msgDiv.appendChild(wrap);
 }
 function renderSidebar() {
 const list = document.getElementById('history-list');
@@ -4294,7 +4366,9 @@ if (!list) return;
 list.innerHTML = '';
 if (!Array.isArray(chats)) chats = [];
 const pins = getPins();
-[...chats].sort((a, b) => pins.includes(b.id) - pins.includes(a.id)).forEach(chat => {
+const folderName = c => (folders.find(f => f.id === c.folder_id) || {}).name || '';
+let lastGroup = '';
+[...chats].sort((a, b) => (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0) || folderName(a).localeCompare(folderName(b))).forEach(chat => {
 if (search && !chat.title.toLowerCase().includes(search)) return;
 const item = document.createElement('div');
 item.className = 'history-item' + (chat.id === currentChatId ? ' active' : '');
@@ -4320,8 +4394,24 @@ delBtn.innerText = '🗑️';
 delBtn.onclick = (e) => deleteChat(chat.id, e);
 item.appendChild(title);
 item.appendChild(pinBtn);
+[['📁', 'Folder', ev => setFolder(chat, ev)], ['🔗', 'Share', ev => shareChat(chat.id, ev)]].forEach(([icon, tip, fn]) => {
+const b = document.createElement('button');
+b.className = 'item-action-btn';
+b.innerText = icon;
+b.title = tip;
+b.onclick = fn;
+item.appendChild(b);
+});
 item.appendChild(renameBtn);
 item.appendChild(delBtn);
+const group = chat.pinned ? '' : folderName(chat);
+if (group && group !== lastGroup) {
+const h = document.createElement('div');
+h.className = 'sb-label';
+h.textContent = '📁 ' + group;
+list.appendChild(h);
+}
+lastGroup = group;
 list.appendChild(item);
 });
 }
@@ -4958,8 +5048,14 @@ let el = msgDiv.previousElementSibling;
 while (el && !(el._hist && el._hist.role === 'user')) el = el.previousElementSibling;
 if (!el) return;
 if (el._hasFile) { alert('Answers to messages with attachments cannot be regenerated yet.'); return; }
-submitEditedMessage(el, el._hist.content);
+const pos = currentHistory.indexOf(el._hist);
+const redo = () => { delete versionsCache[currentChatId]; submitEditedMessage(el, el._hist.content); };
+if (tempChat || isStreaming) return redo();
+api(`/api/chats/${currentChatId}/versions`, 'POST', { position: pos, prompt: el._hist.content, content: text })
+.then(redo)
+.catch(() => alert('Could not keep the old answer, so nothing was changed.'));
 };
+setTimeout(() => showVersions(msgDiv), 0);
 if (TTS_OK) {
 const rdBtn = document.createElement('button');
 rdBtn.className = 'action-btn rd-btn';
@@ -6875,6 +6971,139 @@ def _owns_chat(user: AuthUser, chat_id: str) -> bool:
     return bool(res.data)
 
 
+class ChatMetaRequest(BaseModel):
+    pinned: Optional[bool] = None
+    folder: Optional[str] = None  # folder name, "" removes the chat from its folder
+    instructions: Optional[str] = None
+
+
+class VersionRequest(BaseModel):
+    position: int
+    prompt: str
+    content: str
+
+
+@app.get("/api/folders")
+def list_folders(user: AuthUser = Depends(require_user)):
+    try:
+        return JSONResponse(user.db.table("folders").select("*").order("name").execute().data or [])
+    except Exception as e:
+        return server_error(e)
+
+
+@app.post("/api/chats/{chat_id}/meta")
+def chat_meta(chat_id: str, body: ChatMetaRequest, user: AuthUser = Depends(require_user)):
+    try:
+        if not _owns_chat(user, chat_id):
+            return JSONResponse({"detail": "Chat not found."}, status_code=404)
+        change: Dict[str, Any] = {}
+        if body.pinned is not None:
+            change["pinned"] = body.pinned
+        if body.folder is not None:
+            name = body.folder.strip()[:40]
+            change["folder_id"] = None
+            if name:
+                found = user.db.table("folders").select("id").eq("name", name).execute().data
+                if not found:
+                    found = user.db.table("folders").insert({"user_id": user.id, "name": name}).execute().data
+                change["folder_id"] = found[0]["id"]
+                if body.instructions is not None:
+                    user.db.table("folders").update(
+                        {"instructions": body.instructions[:4000]}
+                    ).eq("id", found[0]["id"]).execute()
+        if change:
+            user.db.table("chats").update(change).eq("id", chat_id).execute()
+        return JSONResponse({"ok": True})
+    except Exception as e:
+        return server_error(e)
+
+
+def folder_context(user: AuthUser, chat_id: Optional[str]) -> str:
+    try:
+        chat = user.db.table("chats").select("folder_id").eq("id", chat_id).execute().data
+        if not chat or not chat[0].get("folder_id"):
+            return ""
+        folder = user.db.table("folders").select("instructions").eq("id", chat[0]["folder_id"]).execute().data
+        text = (folder[0].get("instructions") or "") if folder else ""
+        return ("\n\nInstructions for this project folder:\n" + text) if text else ""
+    except Exception as ex:
+        print("Folder instructions unavailable:", ex)
+        return ""
+
+
+@app.get("/api/chats/{chat_id}/versions")
+def list_versions(chat_id: str, user: AuthUser = Depends(require_user)):
+    try:
+        q = user.db.table("answer_versions").select("position,prompt,content").eq("chat_id", chat_id)
+        return JSONResponse(q.order("id").execute().data or [])
+    except Exception as e:
+        return server_error(e)
+
+
+@app.post("/api/chats/{chat_id}/versions")
+def save_version(chat_id: str, body: VersionRequest, user: AuthUser = Depends(require_user)):
+    try:
+        if not _owns_chat(user, chat_id):
+            return JSONResponse({"detail": "Chat not found."}, status_code=404)
+        user.db.table("answer_versions").insert({
+            "chat_id": chat_id, "user_id": user.id, "position": body.position,
+            "prompt": body.prompt, "content": body.content,
+        }).execute()
+        return JSONResponse({"ok": True})
+    except Exception as e:
+        return server_error(e)
+
+
+@app.post("/api/chats/{chat_id}/share")
+def share_chat(chat_id: str, user: AuthUser = Depends(require_user)):
+    """Saves a frozen, text-only copy of the chat under a random link."""
+    try:
+        if not _owns_chat(user, chat_id):
+            return JSONResponse({"detail": "Chat not found."}, status_code=404)
+        rows = (user.db.table("messages").select("role,content").eq("chat_id", chat_id)
+                .order("created_at", desc=False).execute().data or [])
+        for r in rows:
+            r["content"] = re.sub(r"!\[[^\]]*\]\(data:image/[^)]*\)", "[image]", r.get("content") or "")
+        token = secrets.token_urlsafe(24)
+        user.db.table("shares").delete().eq("chat_id", chat_id).execute()
+        user.db.table("shares").insert(
+            {"token": token, "user_id": user.id, "chat_id": chat_id, "snapshot": rows}
+        ).execute()
+        return JSONResponse({"path": f"/share/{token}"})
+    except Exception as e:
+        return server_error(e)
+
+
+@app.delete("/api/chats/{chat_id}/share")
+def unshare_chat(chat_id: str, user: AuthUser = Depends(require_user)):
+    try:
+        user.db.table("shares").delete().eq("chat_id", chat_id).execute()
+        return JSONResponse({"ok": True})
+    except Exception as e:
+        return server_error(e)
+
+
+@app.get("/share/{token}", response_class=HTMLResponse)
+def view_share(token: str):
+    try:
+        rows = supabase.rpc("get_share", {"p_token": token}).execute().data
+    except Exception as e:
+        print(f"Share error: {e!r}")
+        rows = None
+    if not rows:
+        return HTMLResponse("<h3>This link does not exist or was removed.</h3>", status_code=404)
+    body = "".join(
+        f"<p><b>{'You' if m.get('role') == 'user' else 'NOVA AI'}</b></p>"
+        f"<div dir='auto' style='white-space:pre-wrap'>{html.escape(m.get('content') or '')}</div>"
+        for m in rows
+    )
+    return HTMLResponse(
+        "<!doctype html><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
+        "<meta name='robots' content='noindex'><title>Shared chat</title>"
+        "<body style='font-family:system-ui;max-width:760px;margin:auto;padding:20px;line-height:1.6'>" + body
+    )
+
+
 @app.get("/api/chats/{chat_id}/messages")
 def get_messages(chat_id: str, user: AuthUser = Depends(require_user)):
     try:
@@ -7872,6 +8101,7 @@ def chat_endpoint(
                 system_instruction += TEMP_HINT
             else:
                 system_instruction += build_user_context(user, maybe_remember(user, message))
+                system_instruction += folder_context(user, body.chat_id)
         except Exception as e:
             print(f"user context error: {e}")
         web_search = body.web_search
