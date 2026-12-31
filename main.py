@@ -32,6 +32,8 @@ except ImportError:
     SDK_MODE = "LEGACY"
 
 MODEL_NAME = os.environ.get("GEMINI_MODEL", "gemini-3.8-flash")
+# Short, simple messages go to this faster model. Set it to empty to turn this off.
+FAST_MODEL = os.environ.get("GEMINI_FAST_MODEL", "gemini-3.5-flash-lite").strip()
 # 0 = no "thinking" (fastest). Raise it (e.g. 1024) if you want deeper answers.
 THINKING_BUDGET = int(os.environ.get("GEMINI_THINKING_BUDGET", "0"))
 # Smart routing: easy messages use THINKING_BUDGET (fast), hard ones (code, math, long text,
@@ -8012,9 +8014,12 @@ def build_config(system_instruction: str, tools, use_thinking: bool):
         # use_thinking is True/False, or a 1-item tuple (budget,) chosen by pick_thinking_budget().
         budget = use_thinking[0] if isinstance(use_thinking, tuple) else THINKING_BUDGET
         try:
-            kwargs["thinking_config"] = types.ThinkingConfig(
-                thinking_budget=budget
-            )
+            if MODEL_NAME.replace("models/", "").startswith("gemini-3"):
+                # Gemini 3 uses levels; "low" is valid for 3.8 Flash ("minimal" is not).
+                level = "medium" if budget >= max(THINKING_BUDGET_HARD, 1) else "low"
+                kwargs["thinking_config"] = types.ThinkingConfig(thinking_level=level)
+            else:
+                kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=budget)
         except Exception:
             pass
     return types.GenerateContentConfig(**kwargs)
@@ -8221,6 +8226,13 @@ def chat_endpoint(
             "use_thinking": (pick_thinking_budget(message, DOC_HINT in system_instruction),),
             "model": MODEL_NAME, "timeout": None, "plain": False,
         }
+        easy = (
+            FAST_MODEL and len(message) <= 200 and not _HARD_RE.search(message)
+            and not web_search and not body.code_execution and DOC_HINT not in system_instruction
+            and not body.file and not body.images and not body.attached
+        )
+        if easy:
+            state["model"], state["use_thinking"] = FAST_MODEL, False
         usage: Dict[str, int] = {}
 
         if SDK_MODE == "NEW":
@@ -8428,6 +8440,12 @@ def chat_endpoint(
                     # 400 INVALID_ARGUMENT: this model rejected something in the request.
                     # Simplify step by step: first without "thinking", then without tools.
                     bad_request = "400" in err_msg and "INVALID_ARGUMENT" in err_msg
+                    # Fast model failed before answering: use the main model instead.
+                    if FAST_MODEL and state["model"] == FAST_MODEL and not total_output_text:
+                        print(f"[retry] fast model failed -> {MODEL_NAME}: {err_msg[:120]}")
+                        state["model"] = MODEL_NAME
+                        extra += 1
+                        continue
                     if (
                         state["use_thinking"]
                         and ("thinking" in err_msg.lower() or bad_request)
