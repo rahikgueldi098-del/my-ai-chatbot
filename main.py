@@ -405,6 +405,44 @@ analytics_store = {
 }
 
 
+def server_error(e: Exception):
+    """Log the real error on the server, show the user a safe message."""
+    print(f"Server error: {e!r}")
+    return JSONResponse({"error": "Something went wrong. Please try again."}, status_code=500)
+
+
+def auth_error(e: Exception, status: int):
+    """Supabase Auth messages are meant for users; anything else stays private."""
+    print(f"Auth error: {e!r}")
+    ok = type(e).__name__.startswith("Auth") and "Retryable" not in type(e).__name__
+    msg = str(e) if ok else "Could not sign you in right now. Please try again."
+    return JSONResponse({"detail": msg}, status_code=status)
+
+
+# Optional shared rate limiting. Set both variables in Vercel to turn it on.
+UPSTASH_URL = os.environ.get("UPSTASH_REDIS_REST_URL", "").rstrip("/")
+UPSTASH_TOKEN = os.environ.get("UPSTASH_REDIS_REST_TOKEN", "")
+
+
+def _shared_rate_limit(key: str, limit: int) -> Optional[bool]:
+    if not (UPSTASH_URL and UPSTASH_TOKEN):
+        return None
+    try:
+        import urllib.request
+
+        k = f"rl:{key}:{int(time.time() // RATE_LIMIT_WINDOW_SEC)}"
+        req = urllib.request.Request(
+            UPSTASH_URL + "/pipeline",
+            data=json.dumps([["INCR", k], ["EXPIRE", k, RATE_LIMIT_WINDOW_SEC * 2]]).encode(),
+            headers={"Authorization": f"Bearer {UPSTASH_TOKEN}", "Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=2) as r:
+            return int(json.load(r)[0]["result"]) <= limit
+    except Exception as ex:
+        print("Shared rate limit unavailable, using memory:", ex)
+        return None
+
+
 def get_client_ip(request: Request) -> str:
     # SECURITY: on Vercel these headers are set by Vercel itself, so the client cannot fake them.
     # (The first value of x-forwarded-for CAN be faked by the user, so it is only a last resort.)
@@ -419,6 +457,9 @@ def get_client_ip(request: Request) -> str:
 
 
 def check_rate_limit(client_ip: str, limit: int = MAX_REQUESTS_PER_WINDOW) -> bool:
+    shared = _shared_rate_limit(client_ip, limit)
+    if shared is not None:
+        return shared
     now = time.time()
     timestamps = ip_request_history[client_ip]
     valid_timestamps = [
@@ -2046,7 +2087,7 @@ HTML_CONTENT = r"""<!DOCTYPE html>
 <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=2">
 <link rel="icon" type="image/png" href="/icons/icon-192.png?v=2">
 <script>(function(){try{var s=JSON.parse(localStorage.getItem('nova_settings')||'{}');var t=s.theme||'dark';var light=t==='light'||(t==='system'&&window.matchMedia&&window.matchMedia('(prefers-color-scheme: light)').matches);if(light)document.documentElement.classList.add('light');var m={small:'14px',medium:'16px',large:'18px'};if(m[s.fontSize])document.documentElement.style.fontSize=m[s.fontSize];}catch(e){}})();</script>
-<script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/marked@12.0.2/marked.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/dompurify@3.2.6/dist/purify.min.js"></script>
 <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/github-dark.min.css">
 <script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
@@ -2479,6 +2520,28 @@ html.light .toggle-btn.temp-on { background: #ede9fe; color: #6d28d9; border-col
 html.light #temp-banner { background: #ede9fe; color: #5b21b6; border-color: #c4b5fd; }
 /* ===== PWA install ===== */
 @media (display-mode: standalone) { html, body { overscroll-behavior: none; } }
+/* ===== NOVA theme ===== */
+:root { --nova: linear-gradient(135deg, #8b5cf6, #22d3ee); }
+body, header { background: #0d1020; }
+#sidebar { background: #090b17; border-right-color: #1d2140; }
+.sb-brand { background: var(--nova); -webkit-background-clip: text; background-clip: text; color: transparent !important; }
+.history-item.active, .sb-row-primary { background: #1b1f3d; }
+.user { background: #262b55; border-radius: 18px 18px 4px 18px; }
+.message pre { background: #070914; border: 1px solid #1d2140; }
+#input-container { background: #151933; border: 1px solid #2b3060; border-radius: 26px; padding: 6px; }
+#input-container:focus-within { border-color: #8b5cf6; box-shadow: 0 0 0 3px rgba(139,92,246,.2); }
+#user-input { background: transparent; border-color: transparent; }
+#send-btn:not(.stop-btn) { background: var(--nova); color: #fff; }
+.welcome-title { background: var(--nova); -webkit-background-clip: text; background-clip: text; color: transparent; }
+.welcome-chips .chip { border-radius: 14px; }
+.welcome-chips .chip:hover { border-color: #8b5cf6; }
+html.light body, html.light header { background: #f7f7fd; }
+html.light #sidebar { background: #eeeefa; }
+html.light .user, html.light .history-item.active, html.light .sb-row-primary { background: #e4e1fb; color: #111; }
+html.light #input-container { background: #fff; border-color: #d9d6f5; }
+html.light #user-input { background: transparent; color: #111; }
+html.light .message pre { background: #171717; }
+.message pre, .message code { direction: ltr; text-align: left; }
 </style>
 </head>
 <body>
@@ -2528,9 +2591,9 @@ html.light #temp-banner { background: #ede9fe; color: #5b21b6; border-color: #c4
 <option value="You are a creative writer and storytelling assistant with a rich, expressive vocabulary.">Creative Writer</option>
 <option value="__NEW__">➕ Add Custom Persona...</option>
 </select>
-<button id="memory-btn" class="toggle-btn" onclick="openMemoryModal()" title="Memory: what the AI remembers about you" aria-label="Memory">🧠</button>
+<button id="memory-btn" class="toggle-btn" onclick="openMemoryModal()" title="Memory: what the AI remembers about you" aria-label="Memory"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="3"/><path d="M9 2v3M15 2v3M9 19v3M15 19v3M2 9h3M2 15h3M19 9h3M19 15h3"/></svg></button>
 <button id="compare-btn" class="toggle-btn" onclick="openCompareModal()" title="Compare: ask the same question to two personas and see both answers">⚖️</button>
-<button id="settings-btn" class="toggle-btn" onclick="openSettingsModal()" title="Settings" aria-label="Settings">⚙️</button>
+<button id="settings-btn" class="toggle-btn" onclick="openSettingsModal()" title="Settings" aria-label="Settings"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M4 7h10M18 7h2M4 17h2M10 17h10"/><circle cx="16" cy="7" r="2"/><circle cx="8" cy="17" r="2"/></svg></button>
 </div>
 </header>
 <div id="temp-banner">👻 Temporary chat · not saved to your history · the AI won't remember it · gone when you leave</div>
@@ -2556,7 +2619,7 @@ html.light #temp-banner { background: #ede9fe; color: #5b21b6; border-color: #c4
 <button id="mic-btn" class="icon-btn" onclick="toggleSpeechRecognition()" title="Voice Dictation">🎤</button>
 <button id="live-btn" class="icon-btn" onclick="startLiveVoice()" title="Live voice conversation (talk with the AI)">🎧</button>
 <button id="enhance-btn" class="icon-btn" onclick="enhanceCurrentPrompt()" title="Magic Wand: Enhance Prompt with AI">🪄</button>
-<textarea id="user-input" placeholder="Ask AI Assistant... (Shift + Enter for new line)" rows="1" onkeydown="handleKeyDown(event)" oninput="autoExpand(this)"></textarea>
+<textarea id="user-input" dir="auto" placeholder="Ask AI Assistant... (Shift + Enter for new line)" rows="1" onkeydown="handleKeyDown(event)" oninput="autoExpand(this)"></textarea>
 <button id="send-btn" onclick="handleSendOrStop()">Send</button>
 </div>
 <div id="quota-note" class="quota-note"></div>
@@ -3639,6 +3702,7 @@ function updateScrollBtn() {
   });
 })();
 const WELCOME_SUGGESTIONS = [
+  { label: '🎓 Study mode', sub: 'Attach a course, get quizzed', text: 'Quiz me on the attached course. Ask one question at a time, wait for my answer, correct it and keep my score.' },
   { label: '📄 Help me write a CV', sub: 'Turn your background into a clean CV', text: 'Help me write a CV. Here is my background: ' },
   { label: '📚 Explain this lesson', sub: 'Get it in simple words', text: 'Explain this lesson in simple words: ' },
   { label: '✉️ Write a professional email', sub: 'Polite, clear and ready to send', text: 'Write a professional email about: ' },
@@ -4212,6 +4276,16 @@ renderSidebar();
 }
 }, t));
 });
+function getPins() {
+try { return JSON.parse(localStorage.getItem('nova_pins') || '[]'); } catch (e) { return []; }
+}
+function togglePin(id, e) {
+e.stopPropagation();
+const pins = getPins();
+const next = pins.includes(id) ? pins.filter(p => p !== id) : pins.concat(id);
+try { localStorage.setItem('nova_pins', JSON.stringify(next)); } catch (err) {}
+renderSidebar();
+}
 function renderSidebar() {
 const list = document.getElementById('history-list');
 const searchInput = document.getElementById('chat-search');
@@ -4219,14 +4293,20 @@ const search = searchInput ? searchInput.value.toLowerCase() : '';
 if (!list) return;
 list.innerHTML = '';
 if (!Array.isArray(chats)) chats = [];
-chats.forEach(chat => {
+const pins = getPins();
+[...chats].sort((a, b) => pins.includes(b.id) - pins.includes(a.id)).forEach(chat => {
 if (search && !chat.title.toLowerCase().includes(search)) return;
 const item = document.createElement('div');
 item.className = 'history-item' + (chat.id === currentChatId ? ' active' : '');
 item.onclick = () => loadChat(chat.id);
 const title = document.createElement('span');
 title.className = 'history-title';
-title.innerText = chat.title || 'New Discussion';
+title.innerText = (pins.includes(chat.id) ? '📌 ' : '') + (chat.title || 'New Discussion');
+const pinBtn = document.createElement('button');
+pinBtn.className = 'item-action-btn';
+pinBtn.innerText = '📌';
+pinBtn.title = 'Pin / unpin';
+pinBtn.onclick = (e) => togglePin(chat.id, e);
 title.title = 'Double-click to rename';
 title.ondblclick = (e) => startRename(chat, title, e);
 const renameBtn = document.createElement('button');
@@ -4239,6 +4319,7 @@ delBtn.className = 'item-action-btn';
 delBtn.innerText = '🗑️';
 delBtn.onclick = (e) => deleteChat(chat.id, e);
 item.appendChild(title);
+item.appendChild(pinBtn);
 item.appendChild(renameBtn);
 item.appendChild(delBtn);
 list.appendChild(item);
@@ -4869,6 +4950,16 @@ dcBtn.innerText = '🔍 Double check';
 dcBtn.title = 'The AI re-reads this answer, looks for mistakes and says how sure it is';
 dcBtn.onclick = () => doubleCheckAnswer(msgDiv, text);
 metaSpan.appendChild(dcBtn);
+const rgBtn = document.createElement('button');
+rgBtn.className = 'action-btn';
+rgBtn.innerText = '🔄 Regenerate';
+rgBtn.onclick = () => {
+let el = msgDiv.previousElementSibling;
+while (el && !(el._hist && el._hist.role === 'user')) el = el.previousElementSibling;
+if (!el) return;
+if (el._hasFile) { alert('Answers to messages with attachments cannot be regenerated yet.'); return; }
+submitEditedMessage(el, el._hist.content);
+};
 if (TTS_OK) {
 const rdBtn = document.createElement('button');
 rdBtn.className = 'action-btn rd-btn';
@@ -6353,6 +6444,16 @@ document.addEventListener('keydown', function (e) { if (e.key === 'Escape') clos
 // ===================== END OF SETTINGS =====================
 window.addEventListener('DOMContentLoaded', () => { initSettings(); initRemember(); handleOAuthRedirect(); updateUserBox(); loadOAuthButtons(); initStorage(); });
 </script>
+<script>
+(function () {
+const box = document.getElementById('chat-box');
+if (!box) return;
+// Arabic / Darija: each block picks its own direction.
+const mark = () => box.querySelectorAll('.message p, .message ul, .message ol, .message li, .message h1, .message h2, .message h3, .message table, .message.user')
+.forEach(el => { if (!el.dir) el.dir = 'auto'; });
+new MutationObserver(mark).observe(box, { childList: true, subtree: true });
+})();
+</script>
 </body>
 </html>"""
 
@@ -6365,6 +6466,8 @@ def serve_gui():
 
 # --- Legal pages (Google login asks for a privacy policy and terms link) ---
 LEGAL_CONTACT = os.environ.get("LEGAL_CONTACT_EMAIL", "contact@example.com")
+if LEGAL_CONTACT == "contact@example.com":
+    print("WARNING: set LEGAL_CONTACT_EMAIL in Vercel.")
 APP_DISPLAY_NAME = os.environ.get("APP_NAME", "NOVA AI")
 
 
@@ -6596,7 +6699,7 @@ def auth_signup(body: AuthRequest, request: Request):
             return JSONResponse({"needs_confirmation": True, "email": email})
         return JSONResponse(_session_payload(res))
     except Exception as e:
-        return JSONResponse({"detail": str(e)}, status_code=400)
+        return auth_error(e, 400)
 
 
 @app.post("/api/auth/login")
@@ -6611,7 +6714,7 @@ def auth_login(body: AuthRequest, request: Request):
         )
         return JSONResponse(_session_payload(res))
     except Exception as e:
-        return JSONResponse({"detail": str(e)}, status_code=400)
+        return auth_error(e, 400)
 
 
 def _site_origin(request: Request) -> str:
@@ -6701,7 +6804,7 @@ def auth_refresh(body: RefreshRequest):
         return JSONResponse(_session_payload(res))
     except Exception as e:
         if _is_session_rejected(e):
-            return JSONResponse({"detail": str(e)}, status_code=401)
+            return auth_error(e, 401)
         print("Session refresh failed (temporary):", e)
         return JSONResponse({"detail": "Temporary problem, please try again."}, status_code=503)
 
@@ -6719,7 +6822,7 @@ def get_chats(user: AuthUser = Depends(require_user)):
         )
         return JSONResponse(res.data or [])
     except Exception as e:
-        return JSONResponse({"error": str(e)}, status_code=500)
+        return server_error(e)
 
 
 @app.post("/api/chats")
@@ -6736,7 +6839,7 @@ def create_chat(body: CreateChatRequest, user: AuthUser = Depends(require_user))
             res.data[0] if res.data else {"id": chat_id, "title": title}
         )
     except Exception as e:
-        return JSONResponse({"error": str(e)}, status_code=500)
+        return server_error(e)
 
 
 @app.patch("/api/chats/{chat_id}")
@@ -6758,7 +6861,7 @@ def rename_chat(
             return JSONResponse({"detail": "Chat not found."}, status_code=404)
         return JSONResponse({"id": chat_id, "title": title})
     except Exception as e:
-        return JSONResponse({"error": str(e)}, status_code=500)
+        return server_error(e)
 
 
 def _owns_chat(user: AuthUser, chat_id: str) -> bool:
@@ -6786,7 +6889,7 @@ def get_messages(chat_id: str, user: AuthUser = Depends(require_user)):
         )
         return JSONResponse(res.data or [])
     except Exception as e:
-        return JSONResponse({"error": str(e)}, status_code=500)
+        return server_error(e)
 
 
 @app.delete("/api/chats/{chat_id}")
@@ -6821,7 +6924,7 @@ def delete_chat(chat_id: str, user: AuthUser = Depends(require_user)):
             "user_id", user.id
         ).execute()
     except Exception as e:
-        return JSONResponse({"error": str(e)}, status_code=500)
+        return server_error(e)
     return JSONResponse({"status": "deleted"})
 
 
@@ -6838,7 +6941,7 @@ def list_documents(chat_id: str, user: AuthUser = Depends(require_user)):
         )
         return JSONResponse(res.data or [])
     except Exception as e:
-        return JSONResponse({"error": str(e)}, status_code=500)
+        return server_error(e)
 
 
 @app.post("/api/chats/{chat_id}/documents")
@@ -6961,7 +7064,7 @@ def delete_document(doc_id: str, user: AuthUser = Depends(require_user)):
         storage_delete(user, paths)
         return JSONResponse({"status": "deleted"})
     except Exception as e:
-        return JSONResponse({"error": str(e)}, status_code=500)
+        return server_error(e)
 
 @app.get("/api/files/image")
 def get_stored_image(path: str, user: AuthUser = Depends(require_user)):
@@ -6978,7 +7081,7 @@ def get_stored_image(path: str, user: AuthUser = Depends(require_user)):
         return Response(content=data, media_type=media,
                         headers={"Cache-Control": "private, max-age=3600"})
     except Exception as e:
-        return JSONResponse({"error": str(e)}, status_code=500)
+        return server_error(e)
 
 
 @app.get("/api/documents/{doc_id}/file")
@@ -7005,7 +7108,7 @@ def get_document_file(doc_id: str, user: AuthUser = Depends(require_user)):
         file_bytes, _, _ = decode_file({"data": f[0]["data"]})
         return Response(content=file_bytes, media_type=media)
     except Exception as e:
-        return JSONResponse({"error": str(e)}, status_code=500)
+        return server_error(e)
 
 
 def is_admin(user: AuthUser) -> bool:
@@ -7587,7 +7690,7 @@ def enhance_prompt(
             "/api/enhance-prompt", 500, latency_ms, 0, 0, client_ip,
             user=user, model=MODEL_NAME, error=str(e),
         )
-        return JSONResponse({"error": str(e)}, status_code=500)
+        return server_error(e)
 
 
 def _gemini_once(system_instruction: str, question: str) -> str:
@@ -8186,7 +8289,8 @@ def chat_endpoint(
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        print(f"Server error: {e!r}")
+        raise HTTPException(status_code=500, detail="Something went wrong. Please try again.")
 
 
 # =====================================================================
